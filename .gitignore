@@ -1,0 +1,6 @@
+data/
+results_test/
+results_demo/
+__pycache__/
+*.sqlite
+.ipynb_checkpoints/
