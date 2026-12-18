@@ -35,20 +35,11 @@ python run_analysis.py --data_dir data/demo --results_dir results_demo --db data
 ```
 
 ## Results
-> TODO: run on the real dataset and paste the numbers from `results/summary.txt` here.
-
-| Model | CV ROC-AUC | CV PR-AUC |
-|---|---|---|
-| Baseline | | |
-| Logistic Regression | | |
-| Random Forest | | |
-| Gradient Boosting | | |
-
-Held-out test (later period): ROC-AUC __, PR-AUC __, precision __, recall __, F1 __.
-
-**Key findings:** (write 3-5 bullets from the plots, for example top predictors, which stage drives delay, review-score drop for late orders.)
-
-**Recommendations:** (write 2-3 lines, for example show more realistic estimated dates for high-risk routes, flag high-risk sellers early.)
+**Key findings (96,470 delivered orders):**
+- 8.1% of orders were late.
+- Late orders spend a median of 23.9 days in carrier transit vs 6.9 for on-time orders; seller dispatch differs less (3.4 vs 2.1 days). Delays arise mainly at the carrier stage.
+- Late orders average a review score of 2.57 vs 4.29 for on-time orders.
+- Predictive models trained on order-time features did not generalise to the later test period (late rate fell from 8.8% to 5.3%), so the model is not production-ready.
 
 ## Limitations
 - Only delivered orders are used, so cancelled or lost orders are missing.

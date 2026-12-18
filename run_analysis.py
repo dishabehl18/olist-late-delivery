@@ -5,7 +5,7 @@ Pipeline:
   2. Clean data, engineer features that are KNOWN AT ORDER TIME (no leakage).
   3. Temporal train/test split (train = earlier orders, test = latest 20%).
   4. Compare baseline vs Logistic Regression vs Random Forest vs Gradient Boosting
-     with stratified 5-fold CV on the training period.
+     with forward-chaining (time-series) CV on the training period.
   5. Evaluate best model on the held-out later period, pick the decision threshold
      from out-of-fold predictions only, compute permutation importance.
   6. Root-cause analysis (late rate by month / distance / state, seller dispatch vs
@@ -34,7 +34,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (average_precision_score, confusion_matrix, f1_score,
                              precision_recall_curve, precision_score, recall_score,
                              roc_auc_score, roc_curve)
-from sklearn.model_selection import StratifiedKFold, cross_val_predict, cross_validate
+from sklearn.model_selection import TimeSeriesSplit, cross_validate
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -53,6 +53,7 @@ NUM_FEATURES = [
     "total_freight", "freight_ratio", "total_weight_g", "total_volume_cm3",
     "purchase_month", "purchase_dow", "purchase_hour",
     "seller_prior_n", "seller_prior_late_rate",
+    "platform_late_rate_30d", "platform_n_30d",
 ]
 CAT_FEATURES = ["customer_state", "seller_state", "category"]
 
@@ -136,6 +137,24 @@ def add_seller_history(df: pd.DataFrame, prior_rate: float, smooth: float = 10.0
     return df
 
 
+def add_platform_recent(df: pd.DataFrame, prior_rate: float, window_days: int = 30,
+                        smooth: float = 50.0) -> pd.DataFrame:
+    """Platform-wide late rate over the last `window_days`, using only orders already
+    DELIVERED before this order was placed (known at order time, so no leakage).
+    Captures regime shifts (e.g. holiday peaks, strikes) that a static model misses."""
+    purchase = df["purchase_ts"].values
+    order = np.argsort(df["delivered_ts"].values)
+    d_sorted = df["delivered_ts"].values[order]
+    cum = np.concatenate([[0], np.cumsum(df["is_late"].values[order])])
+    hi = np.searchsorted(d_sorted, purchase, side="left")
+    lo = np.searchsorted(d_sorted, purchase - np.timedelta64(window_days, "D"), side="left")
+    n = hi - lo
+    late = cum[hi] - cum[lo]
+    df["platform_n_30d"] = n
+    df["platform_late_rate_30d"] = (late + smooth * prior_rate) / (n + smooth)
+    return df
+
+
 # ----------------------------------------------------------------------------
 # 3-5. Modeling
 # ----------------------------------------------------------------------------
@@ -168,6 +187,7 @@ def run_models(df, out, log):
     train_mask = df["purchase_ts"] <= cutoff
     prior = df.loc[train_mask, "is_late"].mean()
     df = add_seller_history(df, prior_rate=prior)
+    df = add_platform_recent(df, prior_rate=prior)
 
     train, test = df[train_mask], df[~train_mask]
     X_tr, y_tr = train[NUM_FEATURES + CAT_FEATURES], train["is_late"]
@@ -175,7 +195,9 @@ def run_models(df, out, log):
     log(f"Temporal split at {cutoff:%Y-%m-%d}: train={len(train)} orders "
         f"(late rate {y_tr.mean():.3f}), test={len(test)} orders (late rate {y_te.mean():.3f})")
 
-    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+    # Forward-chaining CV: each fold trains on the past and validates on the next period,
+    # which mimics deployment (random CV would mix old and new orders and look too optimistic).
+    cv = TimeSeriesSplit(n_splits=5)
     rows, best_name, best_auc = [], None, -1
     for name, model in get_models().items():
         res = cross_validate(make_pipeline(model), X_tr, y_tr, cv=cv, n_jobs=1,
@@ -194,8 +216,13 @@ def run_models(df, out, log):
 
     # Decision threshold chosen on out-of-fold predictions (train period only)
     best = make_pipeline(get_models()[best_name])
-    oof = cross_val_predict(best, X_tr, y_tr, cv=cv, method="predict_proba")[:, 1]
-    prec, rec, thr = precision_recall_curve(y_tr, oof)
+    oof_y, oof_p = [], []
+    for tr_i, va_i in cv.split(X_tr):
+        m = make_pipeline(get_models()[best_name]).fit(X_tr.iloc[tr_i], y_tr.iloc[tr_i])
+        oof_p.append(m.predict_proba(X_tr.iloc[va_i])[:, 1])
+        oof_y.append(y_tr.iloc[va_i].values)
+    oof_y, oof = np.concatenate(oof_y), np.concatenate(oof_p)
+    prec, rec, thr = precision_recall_curve(oof_y, oof)
     f1s = 2 * prec[:-1] * rec[:-1] / np.clip(prec[:-1] + rec[:-1], 1e-9, None)
     threshold = float(thr[np.argmax(f1s)])
 
